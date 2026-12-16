@@ -13,7 +13,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const pub = (s) => ({ id: s.id, kind: s.kind, kindName: KN[s.kind]?.[0] || '', stage: s.stage, total: KN[s.kind]?.[1] || 0, ended: s.ended, crisis: s.crisis, region: s.crisis_region, title: s.title });
 
 export const store = {
-  init: async () => ({ id: 'demo' }),
+  init: async () => null,
+  signIn: async () => ({ id: 'demo', app_metadata: { aki_human_at: 'demo' } }),
+  isHuman: () => true,
   getProfile: async () => structuredClone(db.profile),
   saveProfile: async (p) => { db.profile = structuredClone(p); },
   recentSessions: async () => [...db.sessions].reverse(),

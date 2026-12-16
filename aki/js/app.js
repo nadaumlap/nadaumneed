@@ -40,18 +40,58 @@ async function boot() {
   try {
     if (DEMO) ({ store, engine } = await import('./demo.js'));
     else { store = await import('./store.js'); engine = await import('./engine.js'); }
-    await store.init();
-    S.profile = await store.getProfile();
-    applySettings(S.profile.settings);
-    S.ready = true;
-    renderValues();
-    await renderRecent();
-    updateSend();
+    const user = await store.init();
+    if (user) {
+      S.profile = await store.getProfile();
+      applySettings(S.profile.settings);
+    }
+    // 만 19세 확인과 사람 확인을 모두 마친 계정만 바로 시작한다. 하나라도 없으면 첫 화면 확인을 다시 받는다.
+    if (user && S.profile.settings.age19_at && store.isHuman(user)) await ready();
+    else ageGate(true);
   } catch (e) {
     console.error(e);
-    gate(e.code === 'anon'
-      ? '지금은 대화를 시작할 수 없어요. 관리자가 Supabase에서 익명 로그인을 켜야 해요.'
-      : '지금은 아키와 연결할 수 없어요. 잠시 뒤 새로 고쳐 주세요.');
+    gate(bootMessage(e));
+  }
+}
+
+async function ready() {
+  S.ready = true;
+  renderValues();
+  await renderRecent();
+  updateSend();
+}
+function bootMessage(e) {
+  if (e.code === 'anon') return '지금은 대화를 시작할 수 없어요. 관리자가 Supabase에서 익명 로그인을 켜야 해요.';
+  if (e.code === 'captcha') return e.message || '사람 확인을 마치지 못했어요. 새로 고친 뒤 다시 해 주세요.';
+  return '지금은 아키와 연결할 수 없어요. 잠시 뒤 새로 고쳐 주세요.';
+}
+
+// 만 19세 이상 확인(처음 한 번). 확인 전에는 대화를 시작하지 않고, 익명 계정도 만들지 않는다.
+function ageGate(on) {
+  if (on) S.ready = false;
+  $('#ageGate').hidden = !on;
+  document.body.classList.toggle('age-wait', on);
+  $('#input').disabled = on;
+  $('#input').placeholder = on ? '먼저 만 19세 이상인지 확인해 주세요.' : PH_FIRST;
+  $$('#capsules button').forEach((b) => (b.disabled = on));
+  updateSend();
+}
+async function confirmAge() {
+  const btn = $('#ageGo');
+  btn.disabled = true;
+  try {
+    await store.signIn($('#captchaBox'));
+    S.profile = await store.getProfile();
+    S.profile.settings = { ...S.profile.settings, age19_at: new Date().toISOString() };
+    await store.saveProfile(S.profile);
+    applySettings(S.profile.settings);
+    ageGate(false);
+    await ready();
+    $('#input').focus({ preventScroll: true });
+  } catch (e) {
+    console.error(e);
+    btn.disabled = !$('#ageOk').checked;
+    toast(e.code === 'captcha' || e.code === 'anon' ? bootMessage(e) : '확인을 저장하지 못했어요. 다시 눌러 주세요.');
   }
 }
 
@@ -84,6 +124,8 @@ function bindUi() {
     submit();
   });
   $('#composer').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+  $('#ageOk').addEventListener('change', () => ($('#ageGo').disabled = !$('#ageOk').checked));
+  $('#ageGo').addEventListener('click', confirmAge);
   $$('#capsules [data-kind]').forEach((b) => b.addEventListener('click', () => begin(b.dataset.kind)));
   $$('#helpers [data-say]').forEach((b) => b.addEventListener('click', () => send(b.dataset.say)));
   $('#helpers [data-act="undo"]').addEventListener('click', undoLast);
@@ -195,7 +237,7 @@ function newChat() {
   document.body.classList.add('first');
   document.body.classList.remove('chatting');
   $('#heroImg').classList.add('float');
-  $('#input').placeholder = PH_FIRST;
+  $('#input').placeholder = $('#ageGate').hidden ? PH_FIRST : '먼저 만 19세 이상인지 확인해 주세요.';
   $$('#recentList button').forEach((b) => b.classList.remove('on'));
   setView('chat');
 }
@@ -609,6 +651,9 @@ async function wipeDialog() {
     renderValues();
     newChat();
     await renderRecent();
+    $('#ageOk').checked = false;
+    $('#ageGo').disabled = true;
+    ageGate(true); // 설정이 지워져 나이 확인도 다시 받는다
     toast('모두 지웠어요.');
   } catch (e) { toast(e.message); }
 }

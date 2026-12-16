@@ -1,4 +1,5 @@
 // 오늘의 카드 그리기와 이미지로 저장. 빈 칸은 보이지 않고, 내부 이름(closest 등)과 JSON은 보이지 않는다.
+// 순서: 날짜 → 우선가치(크게, 맨 먼저) → 오늘의 한 줄 → 나머지 칸 → 마지막 한마디
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 export function dateText(iso) {
@@ -16,13 +17,15 @@ export function cardHtml(row, akiName = '아키') {
   const value = t(c.value);
   return `<article class="card" data-card="${esc(row.id || '')}">
     <div class="c-date">${esc(dateText(row.created_at))}</div>
+    ${value
+      ? `<div class="c-value"><span>내가 먼저 지키고 싶은 것</span><strong>${value}</strong></div>`
+      : (t(c.valueQ) ? `<div class="c-value q"><span>다음에 생각해 볼 질문</span><strong>${t(c.valueQ)}</strong></div>` : '')}
     ${t(c.line) ? `<div class="c-line">${t(c.line)}</div>` : ''}
     <dl>
       ${item('내가 꺼낸 마음', t(c.felt))}
       ${item('각 선택에 끌리는 이유', pulls)}
       ${item('실제 일어난 일', t(c.fact))}
       ${item('내가 떠올린 생각', t(c.thought))}
-      ${value ? item('내가 먼저 지키고 싶은 것', value) : item('다음에 생각해 볼 질문', t(c.valueQ))}
       ${item('처음보다 분명해진 것', t(c.clearer))}
       ${item('다음에 해 볼 작은 일', t(c.next))}
     </dl>

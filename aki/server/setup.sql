@@ -149,13 +149,22 @@ create trigger chat_sessions_touch before update on public.chat_sessions
   for each row execute function public.aki_touch_updated_at();
 
 -- 하루 사용량을 한 번에 올리는 함수(서버 전용)
-create or replace function public.aki_bump_usage(p_user uuid, p_turns int, p_crisis int)
-returns int language sql security definer set search_path = public as $$
+-- 돌려주는 값: 이 사람의 오늘 말 수(user_turns), 모든 이용자를 합친 오늘 말 수(total_turns)
+create index if not exists aki_usage_day_idx on public.aki_usage(day);
+drop function if exists public.aki_bump_usage(uuid,int,int);
+create function public.aki_bump_usage(p_user uuid, p_turns int, p_crisis int)
+returns table(user_turns int, total_turns int)
+language plpgsql security definer set search_path = public as $$
+declare
+  v_day date := (now() at time zone 'utc')::date;
+  v_user int;
+begin
   insert into public.aki_usage(user_id, day, turns, crisis)
-  values (p_user, (now() at time zone 'utc')::date, p_turns, p_crisis)
+  values (p_user, v_day, p_turns, p_crisis)
   on conflict (user_id, day) do update
     set turns = public.aki_usage.turns + excluded.turns,
         crisis = public.aki_usage.crisis + excluded.crisis
-  returning turns;
-$$;
+  returning public.aki_usage.turns into v_user;
+  return query select v_user, coalesce((select sum(a.turns)::int from public.aki_usage a where a.day = v_day), 0);
+end $$;
 revoke execute on function public.aki_bump_usage(uuid,int,int) from public, anon, authenticated;

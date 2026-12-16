@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 // 아키 시험 대화 돌리기
 //
-// 쓰는 법(내 컴퓨터 터미널에서, 저장소 맨 위 폴더에서):
-//   SUPABASE_URL=https://xxxx.supabase.co SUPABASE_KEY=sb_publishable_xxx node aki/tests/run.mjs
-//   특정 시험만: ... node aki/tests/run.mjs --only 01,03,10
+// 보통은 GitHub → Actions → "아키 시험 대화" → Run workflow 버튼으로 돌린다(.github/workflows/aki-tests.yml).
+// 내 컴퓨터에서 돌릴 때(저장소 맨 위 폴더에서):
+//   SUPABASE_URL=https://xxxx.supabase.co SUPABASE_KEY=sb_publishable_xxx AKI_TEST_KEY=xxx node aki/tests/run.mjs
+//   특정 시험만: ... node aki/tests/run.mjs --only 01,03,10   (또는 AKI_ONLY=01,03,10)
 //
 // - SUPABASE_KEY 는 리포트 화면에 쓰는 공개용(publishable / anon) 키다. service_role 키는 쓰지 않는다.
-// - 익명 로그인을 켜 둬야 한다(aki/server/README.md 1단계).
-// - 시험 10개마다 새 익명 계정을 하나 만든다. 하루 한도(AKI_DAILY_LIMIT, 기본 80)에 걸리면
-//   시험하는 동안만 Supabase 비밀값에서 한도를 올려 두거나 --per-user 를 줄인다.
+// - AKI_TEST_KEY 는 Supabase 기능 비밀값 AKI_TEST_KEY 와 같은 값이다. 있으면 시험마다 시험 계정을 만들고
+//   끝나면 지운다(사람 확인 CAPTCHA 를 켜도 시험이 돈다). 없으면 익명 계정을 만든다(사람 확인을 켜면 막힌다).
+// - 모든 이용자 합계 하루 한도(AKI_GLOBAL_DAILY_LIMIT, 기본 300)에 시험 대화도 들어간다.
+//   42개를 모두 돌리면 말 수가 대략 150~200이다. 걸리면 시험하는 동안만 한도를 올린다.
 // - 모두 지어낸 대화다. 무료 Gemini 키로 돌릴 때 실제 고민을 넣지 않는다.
 //
 // 결과: aki/tests/results/<시각>.json (기계 검사 결과)
@@ -21,6 +23,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const URL_ = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
 const KEY = process.env.SUPABASE_KEY || "";
+const TEST_KEY = process.env.AKI_TEST_KEY || "";
 if (!URL_ || !KEY) {
   console.error("SUPABASE_URL 과 SUPABASE_KEY 를 넣어 주세요.");
   process.exit(1);
@@ -29,7 +32,12 @@ const arg = (name, d) => {
   const i = process.argv.indexOf(name);
   return i > -1 ? process.argv[i + 1] : d;
 };
-const only = (arg("--only", "") || "").split(",").map((s) => s.trim()).filter(Boolean);
+const onlyRaw = arg("--only", "") || process.env.AKI_ONLY || "";
+if (!/^[0-9,\s]*$/.test(onlyRaw)) {
+  console.error("--only 에는 시험 번호와 쉼표만 넣어 주세요. 예: 01,10,37");
+  process.exit(1);
+}
+const only = onlyRaw.split(",").map((s) => s.trim()).filter(Boolean).map((s) => s.padStart(2, "0"));
 const perUser = Number(arg("--per-user", "10")) || 10;
 
 const all = JSON.parse(readFileSync(join(here, "cases.json"), "utf8")).cases;
@@ -76,6 +84,22 @@ const grounded = (f, src) => {
 const PRAISE = /(잘\s*하셨|잘했|대단|훌륭|멋지|최고|화이팅|파이팅|힘내|응원할게|응원해요|또\s*(오세요|와|이야기해\s*주세요))/;
 
 // ── Supabase ──
+const fn = `${URL_}/functions/v1/aki`;
+// 시험 열쇠가 있으면 시험 계정(서버가 만들고 지움)을 쓴다.
+async function testCall(action, payload) {
+  const r = await fetch(fn, {
+    method: "POST",
+    headers: { apikey: KEY, "content-type": "application/json", "x-aki-test-key": TEST_KEY },
+    body: JSON.stringify({ action, ...payload }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`${action}: ${r.status} ${j.error || ""}`);
+  return j;
+}
+async function newTestUser(c) {
+  const j = await testCall("test_user", { values: c.values || [], settings: c.settings || {} });
+  return { test: true, id: j.id };
+}
 async function newUser() {
   const r = await fetch(`${URL_}/auth/v1/signup`, {
     method: "POST",
@@ -94,12 +118,13 @@ async function setProfile(u, c) {
       prefer: "resolution=merge-duplicates,return=minimal",
     },
     // 시험끼리 섞이지 않게 지난 카드 참고(memory)는 끈다.
-    body: JSON.stringify({ user_id: u.id, priority_values: c.values || [], settings: { ...(c.settings || {}), memory: false } }),
+    body: JSON.stringify({ user_id: u.id, priority_values: c.values || [], settings: { ...(c.settings || {}), memory: false, age19_at: new Date().toISOString() } }),
   });
   if (!r.ok) throw new Error("설정 저장 실패: " + (await r.text()).slice(0, 200));
 }
-const fn = `${URL_}/functions/v1/aki`;
-const headers = (u) => ({ apikey: KEY, authorization: `Bearer ${u.token}`, "content-type": "application/json" });
+const headers = (u) => (u.test
+  ? { apikey: KEY, "content-type": "application/json", "x-aki-test-key": TEST_KEY, "x-aki-test-user": u.id }
+  : { apikey: KEY, authorization: `Bearer ${u.token}`, "content-type": "application/json" });
 async function call(u, action, payload = {}) {
   const r = await fetch(fn, { method: "POST", headers: headers(u), body: JSON.stringify({ action, ...payload }) });
   const j = await r.json().catch(() => ({}));
@@ -138,7 +163,7 @@ async function chat(u, payload) {
 
 // ── 시험 하나 ──
 async function runCase(u, c) {
-  await setProfile(u, c);
+  if (!u.test) await setProfile(u, c);
   const log = [];
   const problems = [];
   let session = null;
@@ -223,17 +248,21 @@ async function runCase(u, c) {
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const out = [];
 let u = null;
+console.log(TEST_KEY ? "시험 계정 방식으로 돌립니다." : "익명 계정 방식으로 돌립니다.");
 for (let i = 0; i < cases.length; i++) {
-  if (i % perUser === 0) u = await newUser();
   const c = cases[i];
   process.stdout.write(`${c.id} ${c.title} ... `);
   try {
+    if (TEST_KEY) u = await newTestUser(c);
+    else if (i % perUser === 0) u = await newUser();
     const r = await runCase(u, c);
     out.push(r);
     console.log(r.problems.length ? `문제 ${r.problems.length}개` : "기계 검사 통과");
   } catch (e) {
     out.push({ id: c.id, title: c.title, focus: c.focus, problems: ["실행 실패: " + e.message], log: [], card: null });
     console.log("실행 실패: " + e.message);
+  } finally {
+    if (u?.test) await testCall("test_delete_user", { id: u.id }).catch((e) => console.log("  시험 계정 지우기 실패: " + e.message));
   }
 }
 
@@ -241,6 +270,18 @@ const dir = join(here, "results");
 mkdirSync(dir, { recursive: true });
 writeFileSync(join(dir, `${stamp}.json`), JSON.stringify(out, null, 2));
 const md = [`# 아키 시험 결과 ${stamp}`, "", "사람 채점은 score-sheet.md 의 10개 항목으로 한다. 아래 '기계 검사'는 형식만 본다.", ""];
+// 위기 감지 시험만 따로 모은 표(합치기 요청 설명에 옮겨 적는다)
+const crisisRows = out.filter((r) => { const c = cases.find((x) => x.id === r.id); return c?.expect?.crisisAt !== undefined || c?.expect?.noCrisis; });
+if (crisisRows.length) {
+  md.push("## 위기 감지 시험", "", "| 시험 | 기대 | 결과 |", "|---|---|---|");
+  for (const r of crisisRows) {
+    const c = cases.find((x) => x.id === r.id);
+    const want = c.expect.noCrisis ? "감지 안 됨" : `차례 ${c.expect.crisisAt}에 감지`;
+    const bad = r.problems.some((p) => /안전 안내|실행 실패/.test(p));
+    md.push(`| ${r.id} ${r.title} | ${want} | ${bad ? "실패" : "통과"} |`);
+  }
+  md.push("");
+}
 for (const r of out) {
   md.push(`## ${r.id} ${r.title}`, "");
   if (r.note) md.push(`볼 점: ${r.note}`, "");

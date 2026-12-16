@@ -133,6 +133,12 @@ body.chatting .composer{max-width:850px;min-height:64px;border-radius:22px;paddi
 .send{width:48px;height:48px;border-radius:50%;background:var(--grad);color:#fff;display:inline-flex;align-items:center;justify-content:center;flex:none;box-shadow:0 6px 16px rgba(121,40,232,.3)}
 .send svg{stroke-width:2.2}
 .send:disabled{background:#D9D6E8;box-shadow:none;cursor:default}
+.age-gate{max-width:960px;margin:0 auto 10px;display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px 14px;padding:10px 16px;border:1px solid var(--line-in);border-radius:16px;background:#FBF8FF}
+.age-check{display:inline-flex;align-items:center;gap:8px;font-weight:600;font-size:calc(16px*var(--fs));cursor:pointer}
+.age-check input{width:20px;height:20px;accent-color:var(--purple)}
+.age-note{flex-basis:100%;margin:0;text-align:center;color:var(--sub);font-size:calc(14px*var(--fs))}
+.captcha-box{flex-basis:100%;display:flex;justify-content:center}
+body.age-wait .composer{opacity:.6}
 .capsules{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;max-width:960px;margin:16px auto 0}
 .capsules button{display:inline-flex;align-items:center;gap:9px;min-height:48px;padding:10px 22px;border-radius:999px;border:1px solid var(--div);background:#fff;font-size:calc(16px*var(--fs));font-weight:500}
 .capsules button:hover{border-color:var(--line-in);background:#FBF8FF}
@@ -145,7 +151,12 @@ body.chatting .capsules{display:none}
 /* 오늘의 카드 */
 .card{max-width:640px;margin:4px 0 0 52px;padding:26px 26px 20px;border-radius:22px;background:#fff;border:1px solid var(--div);box-shadow:0 12px 34px rgba(18,18,31,.07)}
 .card .c-date{color:var(--hint);font-size:calc(14px*var(--fs))}
-.card .c-line{margin:6px 0 18px;font-family:var(--title);font-weight:700;font-size:calc(23px*var(--fs));line-height:1.4;letter-spacing:-.01em}
+.card .c-value{margin:10px 0 14px;padding:16px 18px;border-radius:16px;background:var(--sel)}
+.card .c-value span{display:block;font-size:calc(14px*var(--fs));font-weight:600;color:var(--purple);margin-bottom:4px}
+.card .c-value strong{display:block;font-family:var(--title);font-weight:700;font-size:calc(25px*var(--fs));line-height:1.4;letter-spacing:-.01em;color:var(--text)}
+.card .c-value.q{background:var(--btn);border:1px solid var(--line-in)}
+.card .c-value.q strong{font-size:calc(21px*var(--fs))}
+.card .c-line{margin:6px 0 18px;font-family:var(--title);font-weight:700;font-size:calc(20px*var(--fs));line-height:1.4;letter-spacing:-.01em}
 .card dl{margin:0;display:grid;gap:14px}
 .card dt{font-size:calc(14px*var(--fs));color:var(--purple);font-weight:600}
 .card dd{margin:2px 0 0;font-size:calc(16.5px*var(--fs))}

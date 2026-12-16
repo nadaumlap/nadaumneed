@@ -71,6 +71,12 @@
           <button data-act="undo">이전 답변 수정</button>
           <button data-say="오늘은 여기까지 할게요.">오늘은 여기까지</button>
         </div>
+        <div class="age-gate" id="ageGate" hidden>
+          <label class="age-check"><input type="checkbox" id="ageOk"> 만 19세 이상입니다</label>
+          <button class="btn primary" id="ageGo" type="button" disabled>시작하기</button>
+          <p class="age-note">아키는 만 19세 이상만 쓸 수 있어요. 처음 한 번만 확인해요.</p>
+          <div class="captcha-box" id="captchaBox" hidden></div>
+        </div>
         <form class="composer" id="composer" autocomplete="off">
           <label class="sr" for="input">아키에게 보낼 말</label>
           <textarea id="input" rows="2" placeholder="고민되는 선택을 편하게 이야기해 주세요." maxlength="2000"></textarea>

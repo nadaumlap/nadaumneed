@@ -18,19 +18,67 @@ async function loadConfig() {
 }
 
 // 가입 없이 바로 쓰도록 익명 로그인을 쓴다. 리포트의 로그인과 섞이지 않게 저장 이름을 따로 둔다.
+// init()은 이 기기에 남은 로그인만 되살린다. 새 익명 계정은 만 19세 확인 뒤 signIn()에서 만든다.
 export async function init() {
   cfg = await loadConfig();
   if (!cfg) throw Object.assign(new Error('설정을 찾지 못했어요.'), { code: 'config' });
   sb = createClient(cfg.url, cfg.key, {
     auth: { storageKey: 'aki.auth.v1', persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
   });
+  const { data: { session } } = await sb.auth.getSession();
+  return session?.user || null;
+}
+
+// 사람 확인(Cloudflare Turnstile). 토큰은 아키 기능(verify_human)이 Cloudflare에 확인하고,
+// 통과하면 계정에 표시(app_metadata.aki_human_at)를 남긴다. 그 표시가 없으면 대화를 받지 않는다.
+const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+function loadTurnstile() {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  return new Promise((ok, no) => {
+    const s = document.createElement('script');
+    s.src = TURNSTILE;
+    s.async = true;
+    s.onload = () => ok(window.turnstile);
+    s.onerror = () => no(Object.assign(new Error('사람 확인 도구를 불러오지 못했어요.'), { code: 'captcha' }));
+    document.head.appendChild(s);
+  });
+}
+async function captchaToken(box) {
+  const siteKey = (window.AKI_CONFIG || {}).turnstileSiteKey;
+  if (!siteKey) throw Object.assign(new Error('사람 확인 설정이 아직 끝나지 않았어요.'), { code: 'captcha' });
+  const ts = await loadTurnstile();
+  box.hidden = false;
+  box.replaceChildren();
+  return new Promise((ok, no) => {
+    ts.render(box, {
+      sitekey: siteKey,
+      language: 'ko',
+      appearance: 'interaction-only',
+      callback: (token) => { box.hidden = true; ok(token); },
+      'error-callback': () => no(Object.assign(new Error('사람 확인을 마치지 못했어요. 다시 눌러 주세요.'), { code: 'captcha' })),
+      'expired-callback': () => no(Object.assign(new Error('사람 확인 시간이 지났어요. 다시 눌러 주세요.'), { code: 'captcha' })),
+    });
+  });
+}
+export const isHuman = (user) => Boolean(user?.app_metadata?.aki_human_at);
+export async function signIn(box) {
   let { data: { session } } = await sb.auth.getSession();
   if (!session) {
     const { data, error } = await sb.auth.signInAnonymously();
     if (error) throw Object.assign(error, { code: 'anon' });
     session = data.session;
   }
-  return session.user;
+  if (isHuman(session.user)) return session.user;
+  const captcha = await captchaToken(box);
+  const r = await fetch(fnUrl(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: apiKey(), Authorization: 'Bearer ' + session.access_token },
+    body: JSON.stringify({ action: 'verify_human', token: captcha }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(d.error || '사람 확인을 마치지 못했어요. 다시 눌러 주세요.'), { code: 'captcha' });
+  const { data: fresh } = await sb.auth.refreshSession();
+  return fresh?.session?.user || session.user;
 }
 
 export const fnUrl = () => cfg.url + '/functions/v1/aki';

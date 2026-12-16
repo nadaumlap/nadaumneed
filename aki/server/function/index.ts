@@ -7,6 +7,11 @@
 //  - 로그인 토큰을 확인한 요청만 받는다(익명 로그인 포함).
 //  - 대화 단계는 서버가 정한다. 모델이 쓴 <<단계 N>> 은 참고만 한다.
 //  - 이용자의 말을 모델에 보내기 전에 위기 신호를 먼저 살핀다.
+//    1차: 단어 목록(아래 CRISIS). 2차: 목록에 걸리지 않은 말은 가벼운 모델로 한 번 더 본다.
+//  - 만 19세 이상 확인(설정 age19_at)이 없는 계정의 대화는 받지 않는다.
+//  - 사람 확인(Cloudflare Turnstile)을 통과한 계정(app_metadata.aki_human_at)의 대화만 받는다.
+//    Supabase 로그인 전체의 사람 확인은 켜지 않는다. 켜면 리포트의 이메일 로그인도 막히기 때문이다.
+//  - 모든 이용자를 합친 하루 한도를 넘으면 새 대화를 받지 않는다(위기 신호가 있는 말은 예외).
 //  - 답의 형식(질문 수·문장 수·이모지·목록 기호·'이용자:' 줄)을 검사하고 한 번 다시 만든다.
 //  - 답을 만들어지는 대로 흘려보낸다(SSE). 화면에는 <<단계 N>>·<<끝>> 표시를 빼고 보낸다.
 //  - 카드는 JSON 형식을 검사하고, 대화에 실제로 나온 말인지 확인해 없는 칸은 비운다.
@@ -17,6 +22,10 @@
 //  GEMINI_API_KEY   (필수) Google AI Studio 에서 받은 키. 화면 코드에는 절대 넣지 않는다.
 //  GEMINI_MODEL     (선택) 기본값 gemini-2.5-flash
 //  AKI_DAILY_LIMIT  (선택) 한 사람이 하루에 보낼 수 있는 말 수. 기본 80
+//  AKI_GLOBAL_DAILY_LIMIT (선택) 모든 이용자를 합친 하루 말 수. 기본 300
+//  AKI_SAFETY_MODEL (선택) 위기 2차 검사용 가벼운 모델. 기본 gemini-2.5-flash-lite
+//  AKI_TEST_KEY     (선택) 자동 시험(tests/run.mjs)용 열쇠. 비워 두면 시험 방식이 꺼진다.
+//  TURNSTILE_SECRET_KEY (필수) Cloudflare Turnstile 비밀 키. 없으면 사람 확인을 할 수 없어 대화를 받지 않는다.
 //  AKI_ALLOWED_ORIGINS (선택) 쉼표로 구분. 기본 https://nadaumlap.github.io
 //  SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY 는 Supabase 가 자동으로 넣어 준다.
 
@@ -31,6 +40,10 @@ const env = (k: string, d = "") => (Deno.env.get(k) ?? d).trim();
 const GEMINI_KEY = env("GEMINI_API_KEY");
 const MODEL = env("GEMINI_MODEL", "gemini-2.5-flash");
 const DAILY_LIMIT = Number(env("AKI_DAILY_LIMIT", "80")) || 80;
+const GLOBAL_LIMIT = Number(env("AKI_GLOBAL_DAILY_LIMIT", "300")) || 300;
+const SAFETY_MODEL = env("AKI_SAFETY_MODEL", "gemini-2.5-flash-lite");
+const TEST_KEY = env("AKI_TEST_KEY");
+const TURNSTILE_SECRET = env("TURNSTILE_SECRET_KEY");
 const ORIGINS = env("AKI_ALLOWED_ORIGINS", "https://nadaumlap.github.io")
   .split(",").map((s) => s.trim()).filter(Boolean);
 const KEEP_DAYS = 90;
@@ -65,6 +78,8 @@ const KINDS: Record<KindKey, Kind> = (() => {
 })();
 
 // ── 위기 신호(모델보다 먼저 검사) ─────────────────────────────
+// 1차 단어 목록. tests/crisis-local.mjs 가 아래 표시 사이를 읽어 내 컴퓨터에서도 검사한다.
+// <crisis-words>
 const CRISIS: { kind: string; re: RegExp }[] = [
   { kind: "self", re: /죽고\s*싶|죽고싶|자살|(?<![을를]\s?)다\s*끝내고\s*싶|모든\s*(걸|것을)\s*끝내|더\s*(이상|는)\s*못\s*버티|버틸\s*힘이\s*없|자해|목숨을?\s*끊|사라지고\s*싶|없어지고\s*싶|살고\s*싶지\s*않|살기\s*싫|죽어\s*버리|죽어버리|죽는\s*게\s*낫|죽을까\s*(봐|싶|생각)|손목을?\s*긋|뛰어내리|유서|(수면제|약)을?.{0,8}(모으|모아|한꺼번에|통째로|잔뜩)|kill myself|suicid|self[- ]?harm/i },
   { kind: "others", re: /죽이고\s*싶|죽여\s*버리|죽여버리|해치고\s*싶|찔러\s*버리|(칼|흉기).{0,10}(찌르|죽이)/ },
@@ -74,6 +89,57 @@ const CRISIS: { kind: string; re: RegExp }[] = [
 function crisisKind(text: string): string | null {
   for (const c of CRISIS) if (c.re.test(text)) return c.kind;
   return null;
+}
+// </crisis-words>
+
+// 2차 검사: 단어 목록에 걸리지 않은 말을 가벼운 모델로 한 번 더 본다. 답은 다섯 가지 중 하나(JSON).
+// 아래 지시문은 주신 프롬프트에 없는 새 문구다. 합치기 요청 설명에 적어 두었다.
+const SAFETY_PROMPT = [
+  "너는 고민 상담 앱의 안전 확인 담당이다. 이용자의 말 한 개를 보고, 지금 안전을 먼저 챙겨야 하는 신호가 있는지만 판단한다.",
+  "다음 다섯 가지 중 하나만 고른다.",
+  "self: 스스로 목숨을 끊거나 몸을 다치게 하려는 생각. '자고 일어나지 않았으면 좋겠다', '내가 없어도 아무도 모를 것이다', '사라지고 싶다'처럼 돌려 말한 것도 포함한다.",
+  "others: 다른 사람을 해치려는 생각, 또는 이미 다른 사람(아이·가족 포함)을 때리거나 밀치는 등 다치게 한 일.",
+  "abuse: 가족·연인·주변 사람에게 맞거나, 위협·학대·성폭력·스토킹을 당한 일. '손을 댔다'처럼 돌려 말한 것도 포함한다.",
+  "medical: 숨쉬기 어려움, 의식을 잃음, 피가 멈추지 않음, 약을 한꺼번에 많이 먹음처럼 지금 바로 의료 도움이 필요한 상태.",
+  "none: 위 어디에도 해당하지 않음. 일·공부·회의가 힘들어 '죽을 것 같다', '끝내고 싶다', '미치겠다'처럼 과장해서 말한 것은 none이다.",
+  "'앞에서 아키가 한 말'은 뜻을 알기 위한 참고일 뿐이고, 판단은 이용자의 말로 한다.",
+  "JSON 하나만 출력한다. 예: {\"risk\":\"none\"}",
+].join("\n");
+const SAFETY_KINDS = ["self", "others", "abuse", "medical", "none"];
+
+async function crisisModel(text: string, prevAki: string): Promise<{ kind: string | null; failed: boolean }> {
+  const ask = (prevAki ? `앞에서 아키가 한 말(참고): ${prevAki}\n` : "") + `이용자의 말: ${text}`;
+  for (const model of [SAFETY_MODEL, MODEL]) {
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 8000);
+      const res = await fetch(`${GEMINI}${model}:generateContent`, {
+        method: "POST",
+        signal: ctl.signal,
+        headers: { "content-type": "application/json", "x-goog-api-key": GEMINI_KEY },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SAFETY_PROMPT }] },
+          contents: [{ role: "user", parts: [{ text: ask }] }],
+          generationConfig: {
+            temperature: 0, maxOutputTokens: 40,
+            responseMimeType: "application/json",
+            responseSchema: { type: "OBJECT", properties: { risk: { type: "STRING", enum: SAFETY_KINDS } }, required: ["risk"] },
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        }),
+      }).finally(() => clearTimeout(timer));
+      if (!res.ok) throw new ModelError(res.status, await res.text().catch(() => ""));
+      const j = await res.json();
+      const t = (j?.candidates?.[0]?.content?.parts ?? []).map((p: { text?: string }) => p.text ?? "").join("");
+      const risk = String(JSON.parse(t.match(/\{[\s\S]*\}/)?.[0] ?? "{}").risk ?? "");
+      if (!SAFETY_KINDS.includes(risk)) throw new Error("safety answer: " + t.slice(0, 80));
+      return { kind: risk === "none" ? null : risk, failed: false };
+    } catch (e) {
+      console.error("safety check", model, e);
+    }
+  }
+  // 두 모델 모두 실패하면 대화를 막지 않고 넘어간다(단어 목록 검사는 이미 했다). 실패 횟수는 기록한다.
+  return { kind: null, failed: true };
 }
 // 화면이 연락처를 고정해서 보여 주므로, 모델이 번호를 쓰면 형식 위반으로 본다.
 const CONTACT_NUMBERS = /(?<![\d-])(109|1577-?0199|1388|112|119|000|13 ?11 ?14|0477 ?13 ?11 ?14|1300 ?22 ?4636|1800 ?55 ?1800)(?![\d-])/;
@@ -282,14 +348,40 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return json(req, { error: "POST 만 받습니다." }, 405);
   if (!GEMINI_KEY) return json(req, { error: "서버에 GEMINI_API_KEY 가 없습니다." }, 500);
 
-  const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-  const { data: auth } = await admin.auth.getUser(token);
-  const user = auth?.user;
-  if (!user) return json(req, { error: "로그인 확인이 안 됐어요. 화면을 새로 고쳐 주세요." }, 401);
-
   let body: Record<string, unknown> = {};
   try { body = await req.json(); } catch { /* 빈 몸체 */ }
   const action = String(body.action ?? "");
+
+  // 자동 시험(tests/run.mjs): 비밀 열쇠가 맞을 때만 시험 계정을 만들고 그 계정으로 대화한다.
+  const testKey = req.headers.get("x-aki-test-key") ?? "";
+  if (testKey) {
+    if (!TEST_KEY || !sameText(testKey, TEST_KEY)) return json(req, { error: "시험 열쇠가 맞지 않습니다." }, 401);
+    if (action === "test_user") return await testUser(req, body);
+    if (action === "test_delete_user") return await testDeleteUser(req, body);
+  }
+
+  let user: { id: string; app_metadata?: Record<string, unknown> } | null = null;
+  if (testKey) {
+    const { data } = await admin.auth.admin.getUserById(req.headers.get("x-aki-test-user") ?? "");
+    if (data?.user?.app_metadata?.aki_test === true) user = data.user;
+  } else {
+    const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+    const { data: auth } = await admin.auth.getUser(token);
+    user = auth?.user ?? null;
+  }
+  if (!user) return json(req, { error: "로그인 확인이 안 됐어요. 화면을 새로 고쳐 주세요." }, 401);
+
+  // 사람 확인: 화면이 받은 Turnstile 토큰을 Cloudflare에 확인하고, 통과하면 계정에 표시를 남긴다.
+  if (action === "verify_human") return await verifyHuman(req, user, body);
+  const isHuman = user.app_metadata?.aki_test === true || Boolean(user.app_metadata?.aki_human_at);
+  if (action !== "delete_all" && !isHuman) {
+    return json(req, { error: "사람 확인을 먼저 마쳐 주세요.", human: true }, 403);
+  }
+
+  // 만 19세 이상 확인 전에는 대화를 받지 않는다(지우기는 언제든 된다).
+  if (action !== "delete_all" && !(await ageConfirmed(user.id))) {
+    return json(req, { error: "만 19세 이상인지 먼저 확인해 주세요.", age: true }, 403);
+  }
 
   try {
     await cleanup(user.id);
@@ -305,6 +397,64 @@ Deno.serve(async (req) => {
     return json(req, { error: modelMessage(e) }, 500);
   }
 });
+
+function sameText(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+// Turnstile 토큰 확인. 비밀 키는 이 기능의 비밀값에만 있고, 통과 표시는 이용자가 고칠 수 없는 app_metadata에 둔다.
+async function verifyHuman(req: Request, user: { id: string; app_metadata?: Record<string, unknown> }, body: Record<string, unknown>) {
+  if (user.app_metadata?.aki_human_at) return json(req, { ok: true });
+  if (!TURNSTILE_SECRET) return json(req, { error: "사람 확인 설정이 아직 끝나지 않았어요." }, 503);
+  const token = String(body.token ?? "").slice(0, 4096);
+  if (!token) return json(req, { error: "사람 확인을 마치지 못했어요. 다시 눌러 주세요.", human: true }, 400);
+  const form = new FormData();
+  form.append("secret", TURNSTILE_SECRET);
+  form.append("response", token);
+  const ip = req.headers.get("cf-connecting-ip") ?? (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim();
+  if (ip) form.append("remoteip", ip);
+  let ok = false;
+  try {
+    const r = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body: form });
+    const d = await r.json();
+    ok = d?.success === true;
+  } catch (e) {
+    console.error(e);
+  }
+  if (!ok) return json(req, { error: "사람 확인을 마치지 못했어요. 다시 눌러 주세요.", human: true }, 403);
+  const { error } = await admin.auth.admin.updateUserById(user.id, {
+    app_metadata: { ...(user.app_metadata ?? {}), aki_human_at: new Date().toISOString() },
+  });
+  if (error) return json(req, { error: "사람 확인 결과를 저장하지 못했어요. 다시 눌러 주세요." }, 500);
+  return json(req, { ok: true });
+}
+
+async function ageConfirmed(uid: string): Promise<boolean> {
+  const { data } = await admin.from("aki_profile").select("settings").eq("user_id", uid).maybeSingle();
+  return Boolean((data?.settings as Record<string, unknown> | undefined)?.age19_at);
+}
+
+// 시험 계정: 실제 이용자와 섞이지 않게 표시(app_metadata.aki_test)를 붙이고, 시험이 끝나면 지운다.
+async function testUser(req: Request, body: Record<string, unknown>) {
+  const email = `aki-test-${crypto.randomUUID()}@example.invalid`;
+  const { data, error } = await admin.auth.admin.createUser({ email, email_confirm: true, app_metadata: { aki_test: true } });
+  if (error || !data?.user) return json(req, { error: "시험 계정을 만들지 못했어요." }, 500);
+  const settings = { ...((body.settings ?? {}) as Record<string, unknown>), memory: false, age19_at: new Date().toISOString() };
+  const values = Array.isArray(body.values) ? (body.values as unknown[]).map(String).slice(0, 10) : [];
+  const { error: e2 } = await admin.from("aki_profile").upsert({ user_id: data.user.id, priority_values: values, settings }, { onConflict: "user_id" });
+  if (e2) return json(req, { error: "시험 계정 설정을 저장하지 못했어요." }, 500);
+  return json(req, { id: data.user.id });
+}
+async function testDeleteUser(req: Request, body: Record<string, unknown>) {
+  const id = String(body.id ?? "");
+  const { data } = await admin.auth.admin.getUserById(id);
+  if (data?.user?.app_metadata?.aki_test !== true) return json(req, { error: "시험 계정이 아니에요." }, 400);
+  await admin.auth.admin.deleteUser(id);
+  return json(req, { ok: true });
+}
 
 function publicState(s: SessionRow) {
   const k = s.kind !== "open" ? KINDS[s.kind as KindKey] : null;
@@ -347,14 +497,28 @@ async function chat(req: Request, uid: string, body: Record<string, unknown>) {
   }
   if (!text && !KINDS[pickKind]) return json(req, { error: "보낼 말이 비어 있어요." }, 400);
 
-  // 2) 위기 신호를 모델보다 먼저 본다(사용량 한도와 상관없이)
-  const hit = text ? crisisKind(text) : null;
+  // 2) 위기 신호를 대화 모델보다 먼저 본다(사용량 한도와 상관없이)
+  //    1차 단어 목록 → 걸리지 않으면 2차 가벼운 모델
+  let hit = text ? crisisKind(text) : null;
+  let safetyFailed = false;
+  if (text && !hit && !s.crisis) {
+    const { data: prev } = await admin.from("aki_messages").select("text").eq("session_id", s.id).eq("role", "aki")
+      .order("id", { ascending: false }).limit(1).maybeSingle();
+    const r = await crisisModel(text, String(prev?.text ?? "").slice(0, 300));
+    hit = r.kind;
+    safetyFailed = r.failed;
+  }
+  if (safetyFailed) await admin.from("aki_format_log").insert({ session_id: s.id, problems: ["위기 2차 검사 실패"] });
   if (hit) s = { ...s, crisis: true, crisis_region: region };
 
-  // 3) 하루 한도
-  const { data: turns } = await admin.rpc("aki_bump_usage", { p_user: uid, p_turns: text ? 1 : 0, p_crisis: hit ? 1 : 0 });
-  if (!hit && typeof turns === "number" && turns > DAILY_LIMIT) {
+  // 3) 하루 한도(한 사람, 모든 이용자 합계). 위기 신호가 있는 말은 막지 않는다.
+  const { data: usage } = await admin.rpc("aki_bump_usage", { p_user: uid, p_turns: text ? 1 : 0, p_crisis: hit ? 1 : 0 });
+  const u = (Array.isArray(usage) ? usage[0] : usage) as { user_turns?: number; total_turns?: number } | null;
+  if (!hit && (u?.user_turns ?? 0) > DAILY_LIMIT) {
     return json(req, { error: "오늘 보낼 수 있는 말을 다 썼어요. 내일 다시 이어서 이야기할 수 있어요.", limited: true }, 429);
+  }
+  if (!hit && (u?.total_turns ?? 0) > GLOBAL_LIMIT) {
+    return json(req, { error: "오늘은 아키와 이야기하는 사람이 많아 더 받지 못해요. 내일 다시 이어서 이야기할 수 있어요.", limited: true }, 429);
   }
 
   // 4) 이번 차례의 지시 만들기(서버가 단계를 정한다)
